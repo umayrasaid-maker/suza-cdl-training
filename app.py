@@ -111,6 +111,63 @@ def hide_announcement(aid):
     with conn() as db: db.execute('UPDATE announcements SET active=0 WHERE id=?',(aid,))
     return jsonify(success=True)
 
+
+# CDL Live: anonymous browser-based audience polling.
+import secrets
+from flask import make_response
+LIVE_OPTIONS = ['Writing emails and reports','Preparing lessons and presentations','Conducting research','Setting and marking assessments','Analysing data','Learning and studying']
+def live_init():
+    with conn() as db:
+        db.executescript("""CREATE TABLE IF NOT EXISTS live_poll (id INTEGER PRIMARY KEY CHECK(id=1), question TEXT NOT NULL, options TEXT NOT NULL, opened INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS live_votes (round INTEGER NOT NULL, voter TEXT NOT NULL, choice INTEGER NOT NULL, PRIMARY KEY(round,voter));""")
+        db.execute('INSERT OR IGNORE INTO live_poll(id,question,options) VALUES(1,?,?)',('What task consumes most of your time at SUZA?',json.dumps(LIVE_OPTIONS)))
+@app.get('/live')
+@app.get('/live/present')
+def live_page():
+    return send_from_directory(ROOT/'static','live.html')
+@app.get('/live/qr.png')
+def live_qr():
+    image=qrcode.make('https://suza-cdl-training.onrender.com/live')
+    buffer=io.BytesIO(); image.save(buffer,format='PNG'); buffer.seek(0)
+    return send_file(buffer,mimetype='image/png')
+@app.get('/api/live')
+def live_state():
+    with conn() as db:
+        p=db.execute('SELECT * FROM live_poll WHERE id=1').fetchone()
+        options=json.loads(p['options']); counts=[0]*len(options)
+        for row in db.execute('SELECT choice,COUNT(*) AS n FROM live_votes WHERE round=? GROUP BY choice',(p['round'],)):
+            if 0<=row['choice']<len(counts): counts[row['choice']]=row['n']
+        voted=db.execute('SELECT choice FROM live_votes WHERE round=? AND voter=?',(p['round'],request.cookies.get('cdl_live_voter',''))).fetchone()
+    return jsonify(question=p['question'],options=options,counts=counts,opened=bool(p['opened']),round=p['round'],voted=voted['choice'] if voted else None)
+@app.post('/api/live/vote')
+def live_vote():
+    d=request.get_json(silent=True) or {}; choice=d.get('choice')
+    voter=request.cookies.get('cdl_live_voter')
+    if not voter or len(voter)!=48: voter=secrets.token_hex(24)
+    with conn() as db:
+        db.execute('BEGIN IMMEDIATE')
+        p=db.execute('SELECT * FROM live_poll WHERE id=1').fetchone()
+        if not p['opened'] or d.get('round')!=p['round']: return jsonify(error='Poll closed or changed. Refresh.'),409
+        if type(choice) is not int or not 0<=choice<len(json.loads(p['options'])): return jsonify(error='Invalid choice'),400
+        db.execute('INSERT OR IGNORE INTO live_votes(round,voter,choice) VALUES(?,?,?)',(p['round'],voter,choice))
+    response=make_response(jsonify(success=True)); response.set_cookie('cdl_live_voter',voter,max_age=86400*30,httponly=True,secure=True,samesite='Lax')
+    return response
+@app.post('/api/live/admin')
+def live_admin():
+    if not authorized(): return denied()
+    d=request.get_json(silent=True) or {}
+    action=d.get('action')
+    with conn() as db:
+        if action in ('open','close'): db.execute('UPDATE live_poll SET opened=? WHERE id=1',(int(action=='open'),))
+        elif action=='new':
+            question=clean(d.get('question'),250); options=d.get('options')
+            if not question or not isinstance(options,list) or not 2<=len(options)<=10 or any(not isinstance(x,str) or not x.strip() for x in options): return jsonify(error='Enter a question and 2–10 options'),400
+            db.execute('UPDATE live_poll SET question=?,options=?,round=round+1,opened=1 WHERE id=1',(question,json.dumps([clean(x,150) for x in options])))
+        elif action=='reset': db.execute('UPDATE live_poll SET round=round+1,opened=1 WHERE id=1')
+        else: return jsonify(error='Invalid action'),400
+    return jsonify(success=True)
+
 init()
+live_init()
 if __name__=='__main__':
     app.run(host=os.environ.get('HOST','127.0.0.1'),port=int(os.environ.get('PORT',5000)),debug=False)
